@@ -4,6 +4,14 @@ All notable changes to kessel will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
+## [0.23.0] - 2026-12-15
+
+### Added
+- feat(bundle): bundle sources held in memory for a host that serves them (#6)
+- feat(bundle): output files name their entry, modules and imports, and may shorten names
+- feat(bundle): bundle sources held in memory, resolved by the caller
+
+
 ## [0.22.0] - 2026-11-25
 
 ### Added
