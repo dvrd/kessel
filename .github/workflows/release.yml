@@ -355,9 +355,25 @@ jobs:
           '
           cat package.json
 
+      # npm leaves out an optional dependency it cannot resolve yet, and the
+      # registry serves a new version minutes after accepting it: a refresh
+      # that runs too early writes a lock that every later `npm ci` refuses.
       - name: Refresh npm lockfile
         working-directory: npm/kessel
-        run: npm install --package-lock-only --ignore-scripts
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          platforms=(kessel-darwin-arm64 kessel-darwin-x64 kessel-linux-arm64 kessel-linux-x64 kessel-win32-x64)
+          node ../../tests/runners/npm_registry_wait.mjs "$VERSION" "${platforms[@]}"
+          npm install --package-lock-only --ignore-scripts
+          for name in "${platforms[@]}"; do
+            locked=$(node -p "require('./package-lock.json').packages['node_modules/@dvrdlibs/$name']?.version ?? ''")
+            if [[ $locked != "$VERSION" ]]; then
+              echo "package-lock.json has @dvrdlibs/$name at '${locked}', not $VERSION" >&2
+              exit 1
+            fi
+          done
 
       - name: Generate CHANGELOG entry
         run: |

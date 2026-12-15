@@ -21,6 +21,7 @@ BundleEmit :: struct {
 	g:        ^BundleGraph,
 	body:     strings.Builder,
 	segments: [dynamic]BundleSegment,
+	imports:  [dynamic]string, // output files the header imports
 }
 
 // The text that denotes an import target in the bundle. A property read used

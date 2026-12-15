@@ -12,11 +12,17 @@ version=$1
 if [[ -n ${KESSEL_PACKAGE_BINARY:-} ]]; then
   KESSEL_PACKAGE_BINARY=$(node -p 'require("node:path").resolve(process.env.KESSEL_PACKAGE_BINARY)')
 fi
+root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
 consumer=$(mktemp -d "${TMPDIR:-/tmp}/kessel-registry.XXXXXX")
 trap 'rm -rf -- "$consumer"' EXIT
 cd "$consumer"
 printf '{"name":"kessel-registry-smoke","private":true}\n' > package.json
 unset NODE_PATH
+
+# The registry can list a version minutes before it serves its tarballs.
+node "$root/tests/runners/npm_registry_wait.mjs" "$version" kessel kessel-darwin-arm64 \
+  kessel-darwin-x64 kessel-linux-arm64 kessel-linux-x64 kessel-win32-x64
+
 npm install --registry=https://registry.npmjs.org --cache ./npm-cache \
   --include=optional --package-lock=true --no-audit --no-fund --save-exact "@dvrdlibs/kessel@$version"
 

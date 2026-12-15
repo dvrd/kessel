@@ -6,6 +6,7 @@ package kessel
 import "core:encoding/json"
 import "core:os"
 import "core:path/filepath"
+import "core:path/slashpath"
 import "core:strings"
 
 BundleSideEffects :: enum u8 { Unknown, None, Listed }
@@ -24,8 +25,16 @@ BUNDLE_IGNORED_PREFIX :: "\x00ignored:"
 // modules it reaches, and bundle_module_add refuses to grow past the bound.
 bundle_graph_load :: proc(g: ^BundleGraph) {
 	for name in g.options.entries {
-		entry, abs_err := filepath.abs(name, g.alloc)
-		if abs_err != nil || !os.is_file(entry) {
+		entry := name
+		readable: bool
+		if g.options.files != nil {
+			_, readable = g.options.files[entry]
+		} else {
+			abs_err: os.Error
+			entry, abs_err = filepath.abs(name, g.alloc)
+			readable = abs_err == nil && os.is_file(entry)
+		}
+		if !readable {
 			bundle_error(g, nil, nil, "cannot read entry file '%s'", name)
 			return
 		}
@@ -36,6 +45,7 @@ bundle_graph_load :: proc(g: ^BundleGraph) {
 			return
 		}
 		g.modules[index].is_entry = true
+		g.entry_paths[index] = name
 		append(&g.entries, index)
 	}
 	for index := 0; index < len(g.modules); index += 1 {
@@ -84,10 +94,21 @@ bundle_module_load :: proc(g: ^BundleGraph, module: ^BundleModule) -> bool {
 		module.transform_records = make([]SourceMapRecord, 1, g.alloc)
 		return bundle_module_parse(g, module, .CJS)
 	}
-	bytes, read_err := os.read_entire_file_from_path(module.path, g.alloc)
-	if read_err != nil {
-		bundle_error(g, module, nil, "cannot read file")
-		return false
+	bytes: []u8
+	if g.options.files != nil {
+		text, held := g.options.files[module.path]
+		if !held {
+			bundle_error(g, module, nil, "cannot read file: it is not in BundleOptions.files")
+			return false
+		}
+		bytes = transmute([]u8)text
+	} else {
+		read_err: os.Error
+		bytes, read_err = os.read_entire_file_from_path(module.path, g.alloc)
+		if read_err != nil {
+			bundle_error(g, module, nil, "cannot read file")
+			return false
+		}
 	}
 	g.source_bytes += len(bytes)
 	if g.source_bytes > BUNDLE_SOURCE_BYTES_MAX {
@@ -97,7 +118,8 @@ bundle_module_load :: proc(g: ^BundleGraph, module: ^BundleModule) -> bool {
 	module.original = string(bytes)
 	module.source = module.original
 	extension := filepath.ext(module.path)
-	package_info := bundle_package_for(g, filepath.dir(module.path))
+	package_info: BundlePackage
+	if g.options.files == nil { package_info = bundle_package_for(g, filepath.dir(module.path)) }
 	module.side_effect_free = bundle_package_side_effect_free(package_info, module.path)
 	module.node_mode = extension == ".mjs" || extension == ".mts" || package_info.type_module
 	switch extension {
@@ -377,6 +399,11 @@ bundle_record_resolve :: proc(g: ^BundleGraph, module: ^BundleModule, record: ^B
 		record.target = BUNDLE_EXTERNAL
 		return
 	}
+	if g.options.files != nil {
+		bundle_record_resolve_memory(g, module, record)
+		if record.target >= 0 && record.kind != .Import { g.modules[record.target].lazy = true }
+		return
+	}
 	// TypeScript sources import the emitted name of a sibling source file.
 	alias := make(map[string][]string, g.alloc)
 	alias[".js"] = []string{".js", ".ts", ".tsx"}
@@ -427,4 +454,58 @@ bundle_record_resolve :: proc(g: ^BundleGraph, module: ^BundleModule, record: ^B
 		record.target = bundle_module_add(g, result.path)
 	}
 	if record.target >= 0 && record.kind != .Import { g.modules[record.target].lazy = true }
+}
+
+// Resolution for a bundle whose sources are in BundleOptions.files.
+@(private="file")
+bundle_record_resolve_memory :: proc(g: ^BundleGraph, module: ^BundleModule, record: ^BundleRecord) {
+	if g.options.resolve != nil {
+		path, external, ok := g.options.resolve(record.specifier, module.path, g.options.resolve_user)
+		switch {
+		case !ok:
+			bundle_error(g, module, record.loc.start, "could not resolve '%s'", record.specifier)
+		case external:
+			record.target = BUNDLE_EXTERNAL
+		case path not_in g.options.files:
+			bundle_error(g, module, record.loc.start,
+				"'%s' resolved to '%s', which is not in BundleOptions.files", record.specifier, path)
+		case:
+			record.target = bundle_module_add(g, path)
+		}
+		return
+	}
+	specifier := record.specifier
+	relative := strings.has_prefix(specifier, "./") || strings.has_prefix(specifier, "../")
+	if !relative && !strings.has_prefix(specifier, "/") {
+		bundle_error(g, module, record.loc.start,
+			"could not resolve '%s': a bundle from memory resolves only relative and absolute paths", specifier)
+		return
+	}
+	// An absolute key matches as written, even one that is not clean.
+	if !relative && specifier in g.options.files {
+		record.target = bundle_module_add(g, specifier)
+		return
+	}
+	// Keys are slash paths on every platform.
+	base := specifier if !relative else slashpath.join({slashpath.dir(module.path, g.alloc), specifier}, g.alloc)
+	base = slashpath.clean(base, g.alloc)
+	if base in g.options.files {
+		record.target = bundle_module_add(g, base)
+		return
+	}
+	for extension in BUNDLE_EXTENSIONS {
+		candidate := strings.concatenate({base, extension}, g.alloc)
+		if candidate in g.options.files {
+			record.target = bundle_module_add(g, candidate)
+			return
+		}
+	}
+	for extension in BUNDLE_EXTENSIONS {
+		candidate := strings.concatenate({slashpath.join({base, "index"}, g.alloc), extension}, g.alloc)
+		if candidate in g.options.files {
+			record.target = bundle_module_add(g, candidate)
+			return
+		}
+	}
+	bundle_error(g, module, record.loc.start, "could not resolve '%s' among BundleOptions.files", specifier)
 }
