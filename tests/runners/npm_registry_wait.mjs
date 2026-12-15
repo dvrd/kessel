@@ -21,12 +21,20 @@ function remaining(limit) {
   return Math.max(0, Math.min(limit, deadline - Date.now()));
 }
 
+// npm resolves a version from the package's abbreviated document, which the
+// registry caches apart from the version's own document: ask for that one, as
+// npm does.
 async function available(name) {
   const signal = AbortSignal.timeout(remaining(request_timeout_ms));
-  const metadata = await fetch(`${registry}/${name}/${version}`, { cache: 'no-store', signal });
+  const metadata = await fetch(`${registry}/${name}`, {
+    cache: 'no-store',
+    headers: { accept: 'application/vnd.npm.install-v1+json' },
+    signal,
+  });
   if (!metadata.ok) return false;
-  const { dist } = await metadata.json();
-  const tarball = await fetch(dist.tarball, { method: 'HEAD', cache: 'no-store', signal });
+  const listed = (await metadata.json()).versions?.[version];
+  if (!listed) return false;
+  const tarball = await fetch(listed.dist.tarball, { method: 'HEAD', cache: 'no-store', signal });
   return tarball.ok;
 }
 
