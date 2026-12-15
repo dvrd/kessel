@@ -104,6 +104,11 @@ BUNDLE_DEFAULT_LOCAL     :: "*default*"
 BundleFormat   :: enum u8 { ESM, CJS, IIFE }
 BundlePlatform :: enum u8 { Node, Browser }
 
+// Resolves one import for a bundle whose sources are in memory. path names a
+// key of BundleOptions.files; external leaves the import as written in the
+// output. ok = false reports the import as unresolved.
+BundleResolve :: proc(specifier, importer: string, user: rawptr) -> (path: string, external: bool, ok: bool)
+
 BundleOptions :: struct {
 	entries:      []string, // at least one; each becomes an output file
 	// Give every dynamically imported module its own chunk instead of
@@ -131,6 +136,15 @@ BundleOptions :: struct {
 	minify:       bool,
 	source_map:   bool,
 	tree_shaking: bool,
+	// Sources the caller holds in memory, keyed by absolute path ("/app/main.js").
+	// When set, nothing is read from disk: every entry and every module must be
+	// a key, no package.json is consulted, and display paths are relative to
+	// "/". Imports go to resolve; without it a relative or absolute specifier
+	// resolves to a key as written, then with each of BUNDLE_EXTENSIONS, then
+	// to its index file. Every other specifier is unresolved unless external.
+	files:        map[string]string,
+	resolve:      BundleResolve,
+	resolve_user: rawptr,
 }
 
 BundleSeverity :: enum u8 { Error, Warning }
@@ -315,7 +329,11 @@ bundle_run :: proc(g: ^BundleGraph, options: BundleOptions) -> (output: BundleOu
 	g.entries = make([dynamic]i32, g.alloc)
 	g.chunks = make([dynamic]BundleChunk, g.alloc)
 	g.entry_files = make(map[i32]string, g.alloc)
-	if cwd, err := os.get_working_directory(g.alloc); err == nil { g.working_dir = cwd }
+	if options.files != nil {
+		g.working_dir = "/"
+	} else if cwd, err := os.get_working_directory(g.alloc); err == nil {
+		g.working_dir = cwd
+	}
 
 	// Each phase depends on the previous one being error-free: linking a
 	// graph with a missing module would only produce follow-on noise.
