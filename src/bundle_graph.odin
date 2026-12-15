@@ -45,6 +45,7 @@ bundle_graph_load :: proc(g: ^BundleGraph) {
 			return
 		}
 		g.modules[index].is_entry = true
+		g.entry_paths[index] = name
 		append(&g.entries, index)
 	}
 	for index := 0; index < len(g.modules); index += 1 {
@@ -480,6 +481,11 @@ bundle_record_resolve_memory :: proc(g: ^BundleGraph, module: ^BundleModule, rec
 			"could not resolve '%s': a bundle from memory resolves only relative and absolute paths", specifier)
 		return
 	}
+	// An absolute key matches as written, even one that is not clean.
+	if !relative && specifier in g.options.files {
+		record.target = bundle_module_add(g, specifier)
+		return
+	}
 	// Keys are slash paths on every platform.
 	base := specifier if !relative else slashpath.join({slashpath.dir(module.path, g.alloc), specifier}, g.alloc)
 	base = slashpath.clean(base, g.alloc)
@@ -495,7 +501,7 @@ bundle_record_resolve_memory :: proc(g: ^BundleGraph, module: ^BundleModule, rec
 		}
 	}
 	for extension in BUNDLE_EXTENSIONS {
-		candidate := strings.concatenate({base, "/index", extension}, g.alloc)
+		candidate := strings.concatenate({slashpath.join({base, "index"}, g.alloc), extension}, g.alloc)
 		if candidate in g.options.files {
 			record.target = bundle_module_add(g, candidate)
 			return

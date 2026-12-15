@@ -134,6 +134,9 @@ BundleOptions :: struct {
 	decorators:   string,            // "legacy" lowers TypeScript experimental decorators
 	emit_decorator_metadata: bool,
 	minify:       bool,
+	// With minify, also shorten function and class names. That changes their
+	// `name` property, so only code that never reads it should ask.
+	minify_names: bool,
 	source_map:   bool,
 	tree_shaking: bool,
 	// Sources the caller holds in memory, keyed by absolute path ("/app/main.js").
@@ -288,6 +291,7 @@ BundleGraph :: struct {
 	entries:        [dynamic]i32,
 	chunks:         [dynamic]BundleChunk,
 	entry_files:    map[i32]string, // entry module to its output file name
+	entry_paths:    map[i32]string, // entry module to its path in BundleOptions.entries
 	runtime_name:   string,         // file that holds the shared helpers
 
 	// State of the chunk being ordered or printed. bundle_chunk_enter loads
@@ -307,6 +311,15 @@ BundleFile :: struct {
 	code:     string,
 	map_json: string, // "" unless a source map was requested
 	entry:    bool,
+	// The path of the entry this file starts, as given in
+	// BundleOptions.entries; "" for a file that starts none.
+	entry_path: string,
+	// Paths of the modules whose code this file holds, in output order. A file
+	// that only starts a wrapped entry, and the shared runtime, hold none.
+	modules:  []string,
+	// Names of the output files this file imports statically, which a page
+	// can preload. Dynamic imports load later and are not listed.
+	imports:  []string,
 }
 
 BundleOutput :: struct {
@@ -329,6 +342,7 @@ bundle_run :: proc(g: ^BundleGraph, options: BundleOptions) -> (output: BundleOu
 	g.entries = make([dynamic]i32, g.alloc)
 	g.chunks = make([dynamic]BundleChunk, g.alloc)
 	g.entry_files = make(map[i32]string, g.alloc)
+	g.entry_paths = make(map[i32]string, g.alloc)
 	if options.files != nil {
 		g.working_dir = "/"
 	} else if cwd, err := os.get_working_directory(g.alloc); err == nil {
@@ -433,6 +447,9 @@ bundle_original_position :: proc(module: ^BundleModule, offset: u32) -> (line, c
 }
 
 bundle_display_path :: proc(g: ^BundleGraph, path: string) -> string {
+	// Keys from memory are slash paths on every platform, so a native
+	// relative path would turn their separators into backslashes on Windows.
+	if g.options.files != nil { return strings.trim_prefix(path, "/") }
 	if g.working_dir != "" {
 		if relative, err := filepath.rel(g.working_dir, path, g.alloc); err == .None {
 			if !strings.has_prefix(relative, "..") { return relative }

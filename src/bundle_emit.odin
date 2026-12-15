@@ -89,7 +89,7 @@ bundle_emit_body :: proc(g: ^BundleGraph, chunk: ^BundleChunk) {
 // exports other chunks asked for, then validate or minify the file.
 @(private="file")
 bundle_emit_file :: proc(g: ^BundleGraph, chunk: ^BundleChunk, split: bool) -> BundleFile {
-	e := BundleEmit{g = g, segments = make([dynamic]BundleSegment, g.alloc)}
+	e := BundleEmit{g = g, segments = make([dynamic]BundleSegment, g.alloc), imports = make([dynamic]string, g.alloc)}
 	append(&e.segments, ..chunk.segments)
 	entry: ^BundleModule
 	if chunk.entry >= 0 && g.modules[chunk.entry].wrap == .None { entry = g.modules[chunk.entry] }
@@ -107,6 +107,13 @@ bundle_emit_file :: proc(g: ^BundleGraph, chunk: ^BundleChunk, split: bool) -> B
 	}
 	if g.options.format == .IIFE { strings.write_string(&header, "})();\n") }
 	output := BundleFile{name = chunk.name, code = strings.to_string(header), entry = entry != nil}
+	if entry != nil { output.entry_path = g.entry_paths[entry.index] }
+	held := make([dynamic]string, 0, len(chunk.modules), g.alloc)
+	for index in chunk.modules {
+		if g.modules[index].included { append(&held, g.modules[index].path) }
+	}
+	output.modules = held[:]
+	output.imports = e.imports[:]
 	bundle_emit_finish(&e, &output, shift)
 	return output
 }
@@ -146,8 +153,18 @@ bundle_emit_facades :: proc(g: ^BundleGraph, files: ^[dynamic]BundleFile) {
 		}
 		append(files, BundleFile{
 			name = g.entry_files[index], code = strings.to_string(builder), entry = true,
+			entry_path = g.entry_paths[index],
+			imports = bundle_facade_imports(g, entry),
 		})
 	}
+}
+
+// A facade imports the chunk that defines its entry, which brings the rest.
+@(private="file")
+bundle_facade_imports :: proc(g: ^BundleGraph, entry: ^BundleModule) -> []string {
+	imports := make([]string, 1, g.alloc)
+	imports[0] = g.chunks[entry.chunk].name
+	return imports
 }
 
 // Start a wrapped ES entry and pass its exports on. CommonJS and IIFE output
@@ -205,7 +222,12 @@ bundle_emit_runtime :: proc(g: ^BundleGraph, used: bit_set[BundleHelper; u16]) -
 	if len(names) != 0 {
 		bundle_template(&builder, "export { @0 };\n", strings.join(names[:], ", ", g.alloc))
 	}
-	return {name = g.runtime_name, code = strings.to_string(builder)}
+	output := BundleFile{name = g.runtime_name, code = strings.to_string(builder)}
+	// The helpers have no source, so the file gets no map, but it is checked
+	// and minified like every other file.
+	e := BundleEmit{g = g, segments = make([dynamic]BundleSegment, g.alloc)}
+	bundle_emit_finish(&e, &output, 0)
+	return output
 }
 
 // Write `template`, replacing `@0`..`@9` with the matching argument. The
@@ -362,7 +384,7 @@ bundle_emit_header :: proc(
 	if g.options.format == .ESM { bundle_emit_external_imports(g, header) }
 	bundle_emit_file_paths(g, header, chunk)
 	if split {
-		bundle_emit_chunk_imports(g, header)
+		bundle_emit_chunk_imports(g, header, &e.imports)
 	} else {
 		bundle_emit_helper_text(g, header)
 	}
@@ -383,7 +405,7 @@ bundle_emit_header :: proc(
 // that define the modules it mentions, one statement per file, sorted so the
 // output does not depend on map iteration order.
 @(private="file")
-bundle_emit_chunk_imports :: proc(g: ^BundleGraph, header: ^strings.Builder) {
+bundle_emit_chunk_imports :: proc(g: ^BundleGraph, header: ^strings.Builder, imports: ^[dynamic]string) {
 	bundle_helpers_close(g)
 	names := make([dynamic]string, g.alloc)
 	for helper in BundleHelper {
@@ -392,6 +414,7 @@ bundle_emit_chunk_imports :: proc(g: ^BundleGraph, header: ^strings.Builder) {
 	if len(names) != 0 {
 		bundle_template(header, "import { @0 } from \"./@1\";\n",
 			strings.join(names[:], ", ", g.alloc), g.runtime_name)
+		append(imports, g.runtime_name)
 	}
 	for &other in g.chunks {
 		clear(&names)
@@ -402,6 +425,7 @@ bundle_emit_chunk_imports :: proc(g: ^BundleGraph, header: ^strings.Builder) {
 		slice.sort(names[:])
 		bundle_template(header, "import { @0 } from \"./@1\";\n",
 			strings.join(names[:], ", ", g.alloc), other.name)
+		append(imports, other.name)
 	}
 }
 
@@ -704,7 +728,7 @@ bundle_emit_minify :: proc(
 	if !bundle_emit_reparse(e, code, shift, &job) { return code, mappings }
 	cg: Codegen
 	sm: SourceMap
-	codegen_print_job(&job, &cg, {minified = true, compress = true, mangle = true}, &sm)
+	codegen_print_job(&job, &cg, {minified = true, compress = true, mangle = true, mangle_names = g.options.minify_names}, &sm)
 	minified := strings.clone(string(cg.buf[:cg.pos]), g.alloc)
 	composed := bundle_map_compose(g, mappings, sm.records[:])
 	return minified, composed
