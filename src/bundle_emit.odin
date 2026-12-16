@@ -73,6 +73,8 @@ bundle_emit_body :: proc(g: ^BundleGraph, chunk: ^BundleChunk) {
 		case .Code:
 			fmt.sbprintf(&e.body, "// %s\n", module.display)
 			bundle_print_module(&e, module, 0)
+		case .External:
+			// Ordering registered the external; the header imports it.
 		}
 	}
 	// In a single file a wrapped entry is started by that file. With several
@@ -403,7 +405,9 @@ bundle_emit_header :: proc(
 
 // Imports of the current chunk from the runtime chunk and from the chunks
 // that define the modules it mentions, one statement per file, sorted so the
-// output does not depend on map iteration order.
+// output does not depend on map iteration order. An entry's file first
+// imports the chunks whose hoisted code runs before its own, in that order:
+// the order of the import statements is the order in which they run.
 @(private="file")
 bundle_emit_chunk_imports :: proc(g: ^BundleGraph, header: ^strings.Builder, imports: ^[dynamic]string) {
 	bundle_helpers_close(g)
@@ -416,17 +420,42 @@ bundle_emit_chunk_imports :: proc(g: ^BundleGraph, header: ^strings.Builder, imp
 			strings.join(names[:], ", ", g.alloc), g.runtime_name)
 		append(imports, g.runtime_name)
 	}
+	evaluates := g.chunks[g.current].evaluates[:]
+	for index in evaluates {
+		bundle_emit_chunk_import(g, header, imports, &g.chunks[index], true)
+	}
 	for &other in g.chunks {
-		clear(&names)
-		for name, owner in g.chunk_imports {
-			if owner == other.index { append(&names, name) }
-		}
-		if len(names) == 0 { continue }
+		if other.index == g.current { continue }
+		if slice.contains(evaluates, other.index) { continue }
+		bundle_emit_chunk_import(g, header, imports, &other, false)
+	}
+}
+
+// The import of the bindings the current chunk mentions from `other`. A chunk
+// that only has to run gets a bare import.
+@(private="file")
+bundle_emit_chunk_import :: proc(
+	g: ^BundleGraph,
+	header: ^strings.Builder,
+	imports: ^[dynamic]string,
+	other: ^BundleChunk,
+	run: bool,
+) {
+	assert(other.index != g.current)
+	assert(other.name != "")
+	names := make([dynamic]string, g.alloc)
+	for name, owner in g.chunk_imports {
+		if owner == other.index { append(&names, name) }
+	}
+	if len(names) == 0 {
+		if !run { return }
+		bundle_template(header, "import \"./@0\";\n", other.name)
+	} else {
 		slice.sort(names[:])
 		bundle_template(header, "import { @0 } from \"./@1\";\n",
 			strings.join(names[:], ", ", g.alloc), other.name)
-		append(imports, other.name)
 	}
+	append(imports, other.name)
 }
 
 // CommonJS code may read __filename and __dirname. After bundling the only

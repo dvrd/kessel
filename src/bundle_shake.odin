@@ -6,6 +6,8 @@ package kessel
 // only when evaluating it provably runs no user code. Anything the analysis
 // does not recognise counts as an effect and is kept.
 
+import "core:slice"
+
 BundleEffects :: struct {
 	module:      ^BundleModule,
 	annotations: map[u32]CodegenAnnotations,
@@ -399,8 +401,9 @@ bundle_shake_target :: proc(
 // ----------------------------------------------------------------------------
 
 BundleEventKind :: enum u8 {
-	Code, // print the hoisted statements of `module`
-	Init, // start the wrapped module that `record` of `module` imports
+	Code,     // print the hoisted statements of `module`
+	Init,     // start the wrapped module that `record` of `module` imports
+	External, // `record` of `module` imports an external, which the file header loads
 }
 
 BundleEvent :: struct {
@@ -415,18 +418,27 @@ BundleOrderFrame :: struct {
 	next:   int,
 }
 
-// ES evaluation order: a depth-first post-order over static imports in source
-// order. The traversal passes through modules that tree shaking dropped,
-// because a kept module may only be reachable through one of them. The
-// explicit stack holds each module at most once.
+// Every hoisted entry's evaluation order, handed to the files that print it.
+// A shared chunk's events form one run that linking proved to be the same for
+// every entry reaching the chunk, so the first entry to reach it sets it. The
+// entry's file loads those chunks in the order their runs appear.
 bundle_order :: proc(g: ^BundleGraph) {
 	bundle_order_check_namespaces(g)
+	seen := make([]i32, len(g.modules), g.alloc)
+	placed := make([]bool, len(g.chunks), g.alloc)
+	for index, ordinal in g.entries {
+		entry := g.modules[index]
+		// Only a hoisted entry has code that runs when its file is loaded.
+		if entry.wrap != .None { continue }
+		events := bundle_order_walk(g, entry, seen, i32(ordinal) + 1, false)
+		bundle_order_place(g, events[:], &g.chunks[entry.chunk], placed)
+	}
 	for &chunk in g.chunks {
 		bundle_chunk_enter(g, chunk.index)
 		defer bundle_chunk_leave(g)
-		// Only a hoisted entry has code that runs when its file is loaded.
-		if chunk.entry >= 0 && g.modules[chunk.entry].wrap == .None {
-			bundle_order_from(g, g.modules[chunk.entry])
+		for event in g.order {
+			if event.kind != .External { continue }
+			bundle_external_for(g, g.modules[event.module].records[event.record].specifier)
 		}
 		// Lazy ES modules still import their externals at the top of the file.
 		for index in chunk.modules {
@@ -441,27 +453,107 @@ bundle_order :: proc(g: ^BundleGraph) {
 	}
 }
 
-@(private="file")
-bundle_order_from :: proc(g: ^BundleGraph, entry: ^BundleModule) {
+// ES evaluation order from one entry: a depth-first post-order over static
+// imports in source order, through hoisted modules. The walk passes through
+// modules that tree shaking dropped, because a kept module may only be
+// reachable through one of them. `all` lists the events of dropped modules
+// too, which is what linking needs, since it runs before tree shaking.
+// `seen` holds the epoch of the last walk that reached each module, so one
+// array serves every entry. The explicit stack holds each module at most once.
+bundle_order_walk :: proc(
+	g: ^BundleGraph,
+	entry: ^BundleModule,
+	seen: []i32,
+	epoch: i32,
+	all: bool,
+) -> [dynamic]BundleEvent {
+	assert(entry.wrap == .None)
+	assert(epoch > 0)
+	assert(len(seen) == len(g.modules))
+	events := make([dynamic]BundleEvent, g.alloc)
 	stack := make([dynamic]BundleOrderFrame, g.alloc)
 	append(&stack, BundleOrderFrame{module = entry.index})
-	entry.visit_state = 1
+	seen[entry.index] = epoch
 	for len(stack) > 0 {
 		assert(len(stack) <= len(g.modules))
 		frame := &stack[len(stack) - 1]
 		module := g.modules[frame.module]
 		descended := false
 		for frame.next < len(module.records) && !descended {
-			record_index := frame.next
+			record_index := i32(frame.next)
 			frame.next += 1
-			descended = bundle_order_record(g, &stack, module, i32(record_index))
+			target := bundle_order_record(g, &events, module, record_index, all)
+			if target < 0 || seen[target] == epoch { continue }
+			seen[target] = epoch
+			append(&stack, BundleOrderFrame{module = target})
+			descended = true
 		}
 		if descended { continue }
-		if module.included {
-			append(&g.order, BundleEvent{kind = .Code, module = module.index})
+		if all || module.included {
+			append(&events, BundleEvent{kind = .Code, module = module.index})
 		}
-		module.visit_state = 2
 		pop(&stack)
+	}
+	return events
+}
+
+// Record the event that import `record_index` of `module` causes in place.
+// Returns the hoisted module to visit first, or -1.
+@(private="file")
+bundle_order_record :: proc(
+	g: ^BundleGraph,
+	events: ^[dynamic]BundleEvent,
+	module: ^BundleModule,
+	record_index: i32,
+	all: bool,
+) -> i32 {
+	record := module.records[record_index]
+	if record.kind != .Import { return -1 }
+	listed := all || module.included
+	event := BundleEvent{module = module.index, record = record_index}
+	if record.target == BUNDLE_EXTERNAL {
+		event.kind = .External
+		if listed { append(events, event) }
+		return -1
+	}
+	assert(record.target >= 0, "unresolved imports are rejected before ordering")
+	target := g.modules[record.target]
+	if target.wrap == .None { return target.index }
+	event.kind = .Init
+	if listed && (all || target.included) { append(events, event) }
+	return -1
+}
+
+// Hand each run of one entry's events to the chunk that holds their modules.
+@(private="file")
+bundle_order_place :: proc(
+	g: ^BundleGraph,
+	events: []BundleEvent,
+	home: ^BundleChunk,
+	placed: []bool,
+) {
+	assert(len(events) > 0, "an entry is always kept")
+	assert(events[len(events) - 1].module == home.entry)
+	start := 0
+	for start < len(events) {
+		chunk := g.modules[events[start].module].chunk
+		end := start + 1
+		for end < len(events) && g.modules[events[end].module].chunk == chunk { end += 1 }
+		run := events[start:end]
+		start = end
+		if chunk == home.index {
+			assert(start == len(events), "linking puts the entry's own modules last")
+			append(&home.order, ..run)
+			continue
+		}
+		assert(!slice.contains(home.evaluates[:], chunk), "linking keeps a chunk's run unbroken")
+		append(&home.evaluates, chunk)
+		if placed[chunk] {
+			assert(slice.equal(g.chunks[chunk].order[:], run), "linking keeps runs equal")
+		} else {
+			placed[chunk] = true
+			append(&g.chunks[chunk].order, ..run)
+		}
 	}
 }
 
@@ -479,34 +571,6 @@ bundle_order_check_namespaces :: proc(g: ^BundleGraph) {
 				"cannot build a namespace object: the module uses 'export *' from an external")
 		}
 	}
-}
-
-// Returns true when the traversal pushed a hoisted dependency to visit first.
-@(private="file")
-bundle_order_record :: proc(
-	g: ^BundleGraph,
-	stack: ^[dynamic]BundleOrderFrame,
-	module: ^BundleModule,
-	record_index: i32,
-) -> bool {
-	record := module.records[record_index]
-	if record.kind != .Import { return false }
-	if record.target == BUNDLE_EXTERNAL {
-		if module.included { bundle_external_for(g, record.specifier) }
-		return false
-	}
-	target := g.modules[record.target]
-	if target.wrap != .None {
-		if module.included && target.included {
-			append(&g.order,
-				BundleEvent{kind = .Init, module = module.index, record = record_index})
-		}
-		return false
-	}
-	if target.visit_state != 0 { return false }
-	target.visit_state = 1
-	append(stack, BundleOrderFrame{module = target.index})
-	return true
 }
 
 bundle_external_for :: proc(g: ^BundleGraph, specifier: string) -> ^BundleExternalImport {

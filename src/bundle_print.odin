@@ -34,10 +34,18 @@ bundle_target_text :: proc(g: ^BundleGraph, target: BundleTarget, callee: bool) 
 	case .Missing, .Ambiguous:
 		panic("unresolved import targets are rejected before printing")
 	case .Symbol:
+		// A hoisted module shared by several entries lives in a file of its
+		// own. Bundle names are unique across files, so the importing file
+		// can import the binding under the very same name. A wrapped module
+		// only names its own locals, from inside its own file.
 		module := g.modules[target.module]
-		if target.name == BUNDLE_DEFAULT_LOCAL { return module.default_name }
-		if final, renamed := module.names[target.name]; renamed { return final }
-		return target.name
+		name := target.name
+		if name == BUNDLE_DEFAULT_LOCAL {
+			name = module.default_name
+		} else if final, renamed := module.names[name]; renamed {
+			name = final
+		}
+		return bundle_chunk_ref(g, module, name)
 	case .Namespace:
 		return bundle_namespace_ref(g, g.modules[target.module])
 	case .Property:

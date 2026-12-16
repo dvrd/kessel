@@ -366,13 +366,20 @@ jobs:
           set -euo pipefail
           platforms=(kessel-darwin-arm64 kessel-darwin-x64 kessel-linux-arm64 kessel-linux-x64 kessel-win32-x64)
           node ../../tests/runners/npm_registry_wait.mjs "$VERSION" "${platforms[@]}"
-          npm install --package-lock-only --ignore-scripts
-          for name in "${platforms[@]}"; do
-            locked=$(node -p "require('./package-lock.json').packages['node_modules/@dvrdlibs/$name']?.version ?? ''")
-            if [[ $locked != "$VERSION" ]]; then
-              echo "package-lock.json has @dvrdlibs/$name at '${locked}', not $VERSION" >&2
-              exit 1
-            fi
+          # npm drops an optional dependency it cannot resolve without failing,
+          # and a registry edge may still serve older metadata: refresh until
+          # the lock holds every platform package, five times at most.
+          for attempt in 1 2 3 4 5; do
+            npm install --package-lock-only --ignore-scripts --prefer-online
+            missing=()
+            for name in "${platforms[@]}"; do
+              locked=$(node -p "require('./package-lock.json').packages['node_modules/@dvrdlibs/$name']?.version ?? ''")
+              [[ $locked == "$VERSION" ]] || missing+=("$name at '${locked}'")
+            done
+            (( ${#missing[@]} == 0 )) && break
+            echo "package-lock.json lacks $VERSION of: ${missing[*]} (attempt $attempt)" >&2
+            (( attempt == 5 )) && exit 1
+            sleep 30
           done
 
       - name: Generate CHANGELOG entry

@@ -18,29 +18,168 @@ bundle_link :: proc(g: ^BundleGraph) {
 
 // A CommonJS module is always wrapped. An ES module is wrapped when it is
 // loaded lazily, and laziness spreads along static imports: a dependency of a
-// lazy module must not run before that module is first asked for.
+// lazy module must not run before that module is first asked for. An entry
+// that other bundled code imports is wrapped too, so that loading its file
+// from another entry does not run it.
+//
+// Every other module is hoisted, including one that several entries share:
+// its file runs it when an entry's file imports that file, ahead of the
+// entry's own code. Where that would change the evaluation order of some
+// entry, the shared chunk is wrapped after all, and laziness spreads from it.
+// Each round wraps at least one more chunk, so there are at most as many
+// rounds as chunks.
 @(private="file")
 bundle_link_wrap :: proc(g: ^BundleGraph) {
 	pending := make([dynamic]i32, g.alloc)
 	for module in g.modules {
 		if module.kind == .CJS { module.wrap = .CJS } else if module.lazy { module.wrap = .ESM }
-		// A module imported from another output file must not run when that
-		// file is loaded, only when its importer reaches the import.
-		if module.kind == .ESM && bundle_imported_across_chunks(g, module) { module.wrap = .ESM }
+		if module.kind == .ESM && module.is_entry && module.cross_chunk { module.wrap = .ESM }
 		if module.wrap != .None { append(&pending, module.index) }
 	}
-	// Each module enters the list at most once, when its wrap first changes.
+	bundle_link_wrap_spread(g, &pending)
+	for _ in 0..=len(g.chunks) {
+		blamed := bundle_link_order_conflict(g)
+		if blamed < 0 { return }
+		chunk := &g.chunks[blamed]
+		assert(chunk.entry < 0 || g.modules[chunk.entry].wrap != .None,
+			"an entry's own modules are never shared")
+		for index in chunk.modules {
+			if g.modules[index].wrap != .None { continue }
+			g.modules[index].wrap = .ESM
+			append(&pending, index)
+		}
+		assert(len(pending) > 0, "a blamed chunk holds hoisted code")
+		bundle_link_wrap_spread(g, &pending)
+	}
+	panic("each round wraps one more chunk, so the rounds end within the chunk count")
+}
+
+// Each module enters the list at most once, when its wrap first changes.
+@(private="file")
+bundle_link_wrap_spread :: proc(g: ^BundleGraph, pending: ^[dynamic]i32) {
 	for len(pending) > 0 {
-		module := g.modules[pop(&pending)]
+		module := g.modules[pop(pending)]
+		assert(module.wrap != .None)
 		for record in module.records {
 			if record.kind != .Import || record.target < 0 { continue }
 			target := g.modules[record.target]
 			if target.wrap != .None { continue }
 			assert(target.kind == .ESM)
 			target.wrap = .ESM
-			append(&pending, target.index)
+			append(pending, target.index)
 		}
 	}
+}
+
+// A chunk whose hoisted code would run out of order, or -1 when there is none.
+// An entry's file imports the shared chunks its order passes through, in that
+// order, before its own code runs. ES evaluation then runs each chunk's
+// hoisted code in one go when its import is reached, and does so once. That
+// reproduces the unbundled order exactly when, for every hoisted entry:
+//   • each shared chunk's events form one unbroken run, and the entry's own
+//     run comes last (the entry module itself is the last event);
+//   • a chunk's run is the same for every entry that reaches it;
+//   • every chunk with hoisted code that loading a chunk may load as well has
+//     its run earlier, since that load would otherwise run it too soon.
+// The walk lists modules that tree shaking may drop later. Dropping events
+// keeps each of these properties.
+@(private="file")
+bundle_link_order_conflict :: proc(g: ^BundleGraph) -> i32 {
+	hoisted := make([]bool, len(g.chunks), g.alloc)
+	for module in g.modules {
+		if module.wrap == .None { hoisted[module.chunk] = true }
+	}
+	loads, words := bundle_chunks_loads(g)
+	seen := make([]i32, len(g.modules), g.alloc)
+	runs := make([][]BundleEvent, len(g.chunks), g.alloc)
+	position := make([]i32, len(g.chunks), g.alloc)
+	for index, ordinal in g.entries {
+		entry := g.modules[index]
+		if entry.wrap != .None { continue }
+		events := bundle_order_walk(g, entry, seen, i32(ordinal) + 1, true)
+		slice.fill(position, -1)
+		blamed := bundle_link_runs_conflict(g, events[:], entry.chunk, runs, position)
+		if blamed >= 0 { return blamed }
+		blamed = bundle_link_loads_conflict(g, entry.chunk, position, hoisted, loads, words)
+		if blamed >= 0 { return blamed }
+	}
+	return -1
+}
+
+// Check the third property for one entry: every chunk that the entry's file,
+// or a chunk in its order, may load and that holds hoisted code must have its
+// run before the loader's. The entry's own file loads after all of them.
+@(private="file")
+bundle_link_loads_conflict :: proc(
+	g: ^BundleGraph,
+	home: i32,
+	position: []i32,
+	hoisted: []bool,
+	loads: []u64,
+	words: int,
+) -> i32 {
+	assert(position[home] < 0, "the entry's own run has no position")
+	assert(len(loads) == words * len(g.chunks))
+	for loader in 0..<i32(len(g.chunks)) {
+		if loader != home {
+			if position[loader] < 0 { continue }
+		}
+		row := loads[int(loader) * words:][:words]
+		for word, word_index in row {
+			if word == 0 { continue }
+			for bit in 0..<64 {
+				if word & (1 << uint(bit)) == 0 { continue }
+				loaded := i32(word_index * 64 + bit)
+				// A cycle through other files leads back to the loader itself.
+				if loaded == loader { continue }
+				if !hoisted[loaded] { continue }
+				// Loading the entry's own file from a shared one would run it early.
+				if loaded == home { return loader }
+				// The entry would load a chunk that its own order never reaches.
+				if position[loaded] < 0 { return loaded }
+				if loader == home { continue }
+				if position[loaded] > position[loader] { return loader }
+			}
+		}
+	}
+	return -1
+}
+
+// Split one entry's events into runs by chunk. Sets `position` to the index
+// of each chunk's run and checks the first two properties.
+@(private="file")
+bundle_link_runs_conflict :: proc(
+	g: ^BundleGraph,
+	events: []BundleEvent,
+	home: i32,
+	runs: [][]BundleEvent,
+	position: []i32,
+) -> i32 {
+	assert(len(events) > 0)
+	assert(g.modules[events[len(events) - 1].module].chunk == home)
+	start := 0
+	count := i32(0)
+	for start < len(events) {
+		chunk := g.modules[events[start].module].chunk
+		end := start + 1
+		for end < len(events) && g.modules[events[end].module].chunk == chunk { end += 1 }
+		run := events[start:end]
+		start = end
+		if chunk == home {
+			// Only the entry's own run may follow it, and that run ends the order.
+			if start < len(events) { return g.modules[events[start].module].chunk }
+			continue
+		}
+		if position[chunk] >= 0 { return chunk }
+		position[chunk] = count
+		count += 1
+		if runs[chunk] == nil {
+			runs[chunk] = run
+		} else if !slice.equal(runs[chunk], run) {
+			return chunk
+		}
+	}
+	return -1
 }
 
 @(private="file")

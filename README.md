@@ -417,9 +417,12 @@ entry plus shared chunks when there are several.
 ES modules that are only imported statically are scope-hoisted: their top-level
 statements share one scope, bindings are renamed where they collide, and
 imports refer to the exporting binding directly, so live bindings and TDZ
-behave as they do unbundled. CommonJS modules, and ES modules that must load
-lazily (required, imported dynamically, or imported from another chunk), keep
-a wrapper and start at the position where they are first imported. Unused
+behave as they do unbundled. A module shared by several entries is hoisted
+into its shared chunk, which runs it when an entry's file imports that chunk.
+CommonJS modules, ES modules that must load lazily (required or imported
+dynamically), and shared modules whose chunk could only run them out of order
+for some entry keep a wrapper and start at the position where they are first
+imported. Unused
 statements and unused modules of `"sideEffects": false` packages are removed.
 TypeScript, JSX and JSON inputs are accepted; every bundle is reparsed and
 checked before it is written.

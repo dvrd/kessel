@@ -1,0 +1,20 @@
+{
+  "entries": [
+    "a.mjs",
+    "b.mjs",
+    "c.mjs"
+  ],
+  "contains": [
+    "var init_core = __esm(",
+    "var require_util = __commonJS("
+  ],
+  "excludes": [
+    "init_late"
+  ],
+  "once": [
+    "console.log('core evaluated'",
+    "console.log('late evaluated'",
+    "console.log('tools evaluated'",
+    "console.log('util loaded')"
+  ]
+}
