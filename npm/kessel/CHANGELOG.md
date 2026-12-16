@@ -4,6 +4,13 @@ All notable changes to kessel will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
+## [0.24.0] - 2026-12-16
+
+### Added
+- feat(bundle): hoist modules shared by several entries into their chunk (#7)
+- feat(bundle): hoist modules shared by several entries into their chunk
+
+
 ## [0.23.0] - 2026-12-15
 
 ### Added
