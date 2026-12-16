@@ -1,0 +1,23 @@
+{
+  "entries": [
+    "a.mjs",
+    "b.mjs",
+    "c.mjs"
+  ],
+  "files": [
+    "a.mjs",
+    "b.mjs",
+    "c.mjs",
+    "chunk-core.mjs",
+    "chunk-widgets.mjs"
+  ],
+  "excludes": [
+    "__esm",
+    "init_"
+  ],
+  "once": [
+    "console.log('format evaluated')",
+    "console.log('core evaluated'",
+    "console.log('widgets evaluated'"
+  ]
+}

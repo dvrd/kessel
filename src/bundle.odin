@@ -23,9 +23,11 @@ package kessel
 //     `__commonJS(function (exports, module) { ... })` and runs on first
 //     `require_x()` call. ES importers read it through `__toESM(require_x())`.
 //   • ESM — an ES module that must evaluate lazily because CommonJS code
-//     requires it, something imports it dynamically, or a wrapped module
+//     requires it, something imports it dynamically, a wrapped module
 //     imports it statically (the closure rule: dependencies of a lazy module
-//     must be lazy too, otherwise they would run before they are asked for).
+//     must be lazy too, otherwise they would run before they are asked for),
+//     or it is shared by several entries in a way hoisting cannot order (see
+//     Chunks).
 //     Its body lives in `__esm(function () { ... })`; consumers read exports
 //     through a getter-based namespace object, which keeps bindings live.
 // Evaluation order is the ES post-order over static imports. Calls that start
@@ -52,12 +54,20 @@ package kessel
 //
 // Chunks. Each user entry, and with `splitting` each dynamically imported
 // module, is a root. Modules reached by the same set of roots share a chunk
-// (one output file). A module imported from another chunk is wrapped like any
-// other lazy module and started at the importing position, which is what keeps
-// evaluation order identical to the unbundled graph: a chunk file only defines
-// its modules when it is loaded and never runs them. Only an entry's private
-// modules are scope-hoisted. Helpers move to a shared runtime chunk so that
-// interop caches are the same object everywhere.
+// (one output file). A shared module is scope-hoisted into its chunk like an
+// entry's private modules: its code runs when the chunk file is loaded, and
+// other files import its bindings by name, which keeps them live. An entry's
+// file imports the shared chunks its evaluation order passes through, in that
+// order, before its own code. That reproduces the unbundled order exactly
+// when, for every entry, each shared chunk's modules run as one unbroken
+// stretch that is the same for every entry reaching it, and no file loads a
+// chunk whose stretch comes later. Linking checks this on the module graph.
+// A shared chunk that fails it is wrapped instead (as are the modules it
+// imports, by the closure rule): its file only defines its modules, and each
+// importer starts them at the importing position. Wrapping costs an
+// initializer call per module at load time, which is why it is the fallback.
+// Helpers move to a shared runtime chunk so that interop caches are the same
+// object everywhere.
 //
 // Not supported yet. Each is reported as an error rather than bundled wrongly:
 // more than one output file outside esm; top-level await outside an entry;
@@ -75,7 +85,8 @@ package kessel
 //   • A binding renamed to resolve a collision, and an anonymous default
 //     export, report the new name through `Function.prototype.name`.
 //   • In ESM output external imports are hoisted, so externals evaluate before
-//     all bundled code. __filename and __dirname name the bundle.
+//     all bundled code of the file that imports them. __filename and
+//     __dirname name the bundle.
 //   • The interop namespace of a CommonJS module lists every own property of
 //     module.exports in definition order; Node lists only the names it can
 //     detect statically, sorted.
@@ -257,7 +268,6 @@ BundleModule :: struct {
 	declared: map[string][dynamic]i32,
 	included: bool,
 	needs_namespace: bool,
-	visit_state: u8,
 
 	names:          map[string]string, // original root name to final bundle name
 	wrapper_name:   string,

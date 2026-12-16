@@ -1,8 +1,8 @@
 package kessel
 
 // Chunks: which output file holds which module, and the per-file state the
-// printer accumulates. See the design note in bundle.odin for why a module
-// imported across files is wrapped rather than hoisted.
+// printer accumulates. See the design note in bundle.odin for when a module
+// imported across files is hoisted into its own file and when it is wrapped.
 
 import "core:fmt"
 import "core:path/filepath"
@@ -14,6 +14,9 @@ BundleChunk :: struct {
 	modules: [dynamic]i32,
 	name:    string, // output file name; "" while the build has a single file
 	exports: map[string]bool, // bindings other chunks import from this one
+	// Chunks whose hoisted code runs before this entry's own, in that order.
+	// The file imports them first, which is what runs them.
+	evaluates: [dynamic]i32,
 
 	// Saved copies of the graph's current-chunk state.
 	externals:      [dynamic]BundleExternalImport,
@@ -119,6 +122,7 @@ bundle_chunk_make :: proc(g: ^BundleGraph, index: i32) -> BundleChunk {
 	return {
 		index = index, entry = -1,
 		modules = make([dynamic]i32, g.alloc),
+		evaluates = make([dynamic]i32, g.alloc),
 		exports = make(map[string]bool, g.alloc),
 		externals = make([dynamic]BundleExternalImport, g.alloc),
 		external_index = make(map[string]i32, g.alloc),
@@ -140,8 +144,38 @@ bundle_chunk_set_entry :: proc(g: ^BundleGraph, chunk: ^BundleChunk, module: ^Bu
 	chunk.entry = module.index
 }
 
-bundle_imported_across_chunks :: proc(g: ^BundleGraph, module: ^BundleModule) -> bool {
-	return module.cross_chunk
+// Which chunks loading each chunk's file may load in turn, transitively, as a
+// bit matrix of `words` u64 per chunk. A file imports another for any binding
+// its modules mention there, and every mention follows a record (an import,
+// a re-export, a require), so the records between chunks bound the imports
+// from above. A dynamic import that starts a chunk of its own loads it later,
+// at run time, and is not followed. Each chunk costs one pass over the edges.
+bundle_chunks_loads :: proc(g: ^BundleGraph) -> (loads: []u64, words: int) {
+	count := len(g.chunks)
+	words = (count + 63) / 64
+	loads = make([]u64, words * count, g.alloc)
+	edges := make([][dynamic]i32, count, g.alloc)
+	for module in g.modules {
+		for record in module.records {
+			if record.target < 0 { continue }
+			if record.kind == .Dynamic && g.options.splitting { continue }
+			target := g.modules[record.target].chunk
+			if target != module.chunk { append(&edges[module.chunk], target) }
+		}
+	}
+	pending := make([dynamic]i32, g.alloc)
+	for start in 0..<count {
+		row := loads[start * words:][:words]
+		append(&pending, i32(start))
+		for len(pending) > 0 {
+			for next in edges[pop(&pending)] {
+				if row[next / 64] & (1 << uint(next % 64)) != 0 { continue }
+				row[next / 64] |= 1 << uint(next % 64)
+				append(&pending, next)
+			}
+		}
+	}
+	return loads, words
 }
 
 // Name every output file. A build with one chunk and a hoisted entry leaves

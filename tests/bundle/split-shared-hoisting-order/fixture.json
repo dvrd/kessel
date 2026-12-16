@@ -1,0 +1,15 @@
+{
+  "entries": [
+    "a.mjs",
+    "b.mjs",
+    "c.mjs"
+  ],
+  "contains": [
+    "var init_late = __esm("
+  ],
+  "once": [
+    "console.log('core evaluated'",
+    "console.log('late evaluated'",
+    "console.log('tools evaluated'"
+  ]
+}
