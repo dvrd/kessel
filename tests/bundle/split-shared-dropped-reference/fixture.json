@@ -1,0 +1,14 @@
+{
+  "entries": [
+    "a.mjs",
+    "b.mjs"
+  ],
+  "files": [
+    "a.mjs",
+    "b.mjs",
+    "chunk-core.mjs"
+  ],
+  "excludes": [
+    "=> 'dead'"
+  ]
+}
