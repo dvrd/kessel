@@ -4,6 +4,13 @@ All notable changes to kessel will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
+## [0.24.1] - 2026-12-17
+
+### Fixed
+- fix(bundle): a dropped statement no longer exports what it refers to (#8)
+- fix(bundle): a dropped statement no longer exports what it refers to
+
+
 ## [0.24.0] - 2026-12-16
 
 ### Added
