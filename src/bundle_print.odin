@@ -164,6 +164,12 @@ bundle_print_renames :: proc(g: ^BundleGraph, module: ^BundleModule, renamed: ^m
 			if model.symbols[ref.resolved].scope != SCOPE_ROOT {
 				continue
 			}
+			// A dropped statement is never printed, and naming its target in
+			// another file would export a binding that file may have dropped.
+			if module.wrap == .None {
+				part := bundle_part_at(module.parts, ref.start)
+				if part >= 0 && !module.parts[part].live { continue }
+			}
 			if ref.name in module.imports {
 				target := bundle_import_target(g, module, ref.name)
 				// Only an unused type import of a TypeScript source reaches here unresolved.

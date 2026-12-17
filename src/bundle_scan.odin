@@ -507,7 +507,6 @@ bundle_walk_children :: proc(scan: ^BundleScan, slot: ^Expression) {
 
 // Top-level statement spans are disjoint and ordered, so a binary search
 // places any offset in its statement.
-@(private="file")
 bundle_part_at :: proc(parts: []BundlePart, offset: u32) -> int {
 	lo, hi := 0, len(parts)
 	for lo < hi {
